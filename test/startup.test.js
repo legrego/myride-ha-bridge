@@ -6,7 +6,13 @@
  *    MyRide login or a tenant ID — it serves the status page and waits for a
  *    token instead of exiting;
  *  - with a MyRide email and password that Cognito rejects, it signs in once,
- *    then idles with the status page up instead of retrying or exiting.
+ *    then idles with the status page up instead of retrying or exiting;
+ *  - when MyRide doesn't offer email and password sign-in at all, it says so
+ *    rather than asking for a corrected password;
+ *  - either way, with a broker set it connects to MQTT before signing in, so Home
+ *    Assistant sees the credentials sensor ON instead of an offline bridge
+ *    (test/fixtures/fake-mqtt-broker.js records what it publishes);
+ *  - with credentials but no broker, it exits before signing in.
  */
 
 "use strict";
@@ -18,6 +24,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { startFakeBroker } = require("./fixtures/fake-mqtt-broker");
 
 const ROOT = path.join(__dirname, "..");
 // index.js loads ../.env for any var not already set; a developer's .env with a
@@ -79,6 +86,33 @@ async function stopBridge(bridge) {
   fs.rmSync(bridge.tmpDir, { recursive: true, force: true });
 }
 
+/** Wait until the broker has received `payload` on `topic`; returns that publish. */
+async function waitForPublish(broker, topic, payload) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const found = broker.published.find((p) => p.topic === topic && p.payload === payload);
+    if (found || Date.now() > deadline) return found;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** Assert the bridge told Home Assistant it is online with a credentials problem. */
+async function assertCredentialsProblemPublished(broker) {
+  const online = await waitForPublish(broker, "myride/bridge/status", "online");
+  assert.ok(online, `no "online" status; published: ${JSON.stringify(broker.published)}`);
+  assert.ok(
+    broker.published.some((p) => p.topic === "homeassistant/binary_sensor/myride_bridge_credentials/config"),
+    "no credentials sensor discovery"
+  );
+  const problem = await waitForPublish(broker, "myride/bridge/credentials", "ON");
+  assert.ok(problem, `credentials sensor not ON; published: ${JSON.stringify(broker.published)}`);
+  assert.equal(problem.retain, true);
+  assert.ok(
+    !broker.published.some((p) => p.topic === "myride/bridge/credentials" && p.payload === "OFF"),
+    "credentials sensor must not read OK"
+  );
+}
+
 async function getStatus(bridge) {
   const res = await fetch(`http://127.0.0.1:${bridge.port}/status`);
   assert.equal(res.status, 200);
@@ -126,17 +160,35 @@ describe("startup with no token", { skip: hasDotEnv && "a .env file is present" 
 
 describe("startup with a rejected MyRide password", { skip: hasDotEnv && "a .env file is present" }, () => {
   let bridge;
+  let broker;
 
   before(async () => {
+    broker = await startFakeBroker();
     bridge = await startBridge({
       // Answers every Cognito call with "Incorrect username or password."
       nodeArgs: ["--require", path.join(__dirname, "fixtures", "cognito-rejects-login.js")],
-      extraEnv: { MYRIDE_EMAIL: "parent@example.com", MYRIDE_PASSWORD: "wrong" },
+      extraEnv: {
+        MYRIDE_EMAIL: "parent@example.com", MYRIDE_PASSWORD: "wrong",
+        MQTT_BROKER: "127.0.0.1", MQTT_PORT: String(broker.port),
+      },
       readyText: "[Bridge] Idling",
     });
   });
 
-  after(() => stopBridge(bridge));
+  after(async () => {
+    await stopBridge(bridge);
+    await broker.close();
+  });
+
+  it("tells Home Assistant the credentials have a problem", async () => {
+    await assertCredentialsProblemPublished(broker);
+    assert.ok(bridge.output.includes("MQTT stays connected"), bridge.output);
+  });
+
+  it("asks for the email and password to be corrected", () => {
+    assert.ok(bridge.output.includes("To fix: correct MYRIDE_EMAIL / MYRIDE_PASSWORD"), bridge.output);
+    assert.ok(bridge.output.includes("[Bridge] Idling — fix the MyRide email and password"), bridge.output);
+  });
 
   it("tries the password once, then idles instead of exiting", () => {
     assert.equal(bridge.exitCode, null, `bridge exited early:\n${bridge.output}`);
@@ -169,5 +221,100 @@ describe("startup with a rejected MyRide password", { skip: hasDotEnv && "a .env
     await new Promise((r) => setTimeout(r, 300));
     await getStatus(bridge);
     assert.equal(bridge.output.match(/\[fake-cognito\] USER_PASSWORD_AUTH/g)?.length, 1, bridge.output);
+  });
+});
+
+describe("startup when MyRide doesn't accept email and password sign-in", { skip: hasDotEnv && "a .env file is present" }, () => {
+  let bridge;
+  let broker;
+
+  before(async () => {
+    broker = await startFakeBroker();
+    bridge = await startBridge({
+      // Answers every Cognito call with "USER_PASSWORD_AUTH flow not enabled for this client".
+      nodeArgs: ["--require", path.join(__dirname, "fixtures", "cognito-rejects-login.js")],
+      extraEnv: {
+        FAKE_COGNITO_REJECTION: "flow-disabled",
+        MYRIDE_EMAIL: "parent@example.com", MYRIDE_PASSWORD: "fine",
+        MQTT_BROKER: "127.0.0.1", MQTT_PORT: String(broker.port),
+      },
+      readyText: "[Bridge] Idling",
+    });
+  });
+
+  after(async () => {
+    await stopBridge(bridge);
+    await broker.close();
+  });
+
+  it("tries once, then asks for a refresh token instead of a corrected password", () => {
+    assert.equal(bridge.exitCode, null, `bridge exited early:\n${bridge.output}`);
+    assert.equal(bridge.output.match(/\[fake-cognito\] USER_PASSWORD_AUTH/g)?.length, 1, bridge.output);
+    assert.ok(bridge.output.includes("MyRide doesn't accept email and password sign-in"), bridge.output);
+    assert.ok(bridge.output.includes("not a problem with your email or password"), bridge.output);
+    assert.ok(!bridge.output.includes("To fix: correct"), bridge.output);
+    assert.ok(bridge.output.includes("[Bridge] Idling — submit a new refresh token"), bridge.output);
+  });
+
+  it("reports it in /status", async () => {
+    const status = await getStatus(bridge);
+    assert.equal(status.tokenExpired, true);
+    assert.equal(status.login.flowDisabled, true);
+    assert.match(status.login.rejected, /flow not enabled/);
+    const rejection = status.events.find((e) => e.marker === "!");
+    assert.match(rejection.message, /doesn't accept email and password sign-in/);
+  });
+
+  it("tells Home Assistant the credentials have a problem", async () => {
+    await assertCredentialsProblemPublished(broker);
+  });
+});
+
+describe("startup with no token and a broker", { skip: hasDotEnv && "a .env file is present" }, () => {
+  let bridge;
+  let broker;
+
+  before(async () => {
+    broker = await startFakeBroker();
+    bridge = await startBridge({
+      extraEnv: { MQTT_BROKER: "127.0.0.1", MQTT_PORT: String(broker.port) },
+      readyText: "Waiting for a refresh token",
+    });
+  });
+
+  after(async () => {
+    await stopBridge(bridge);
+    await broker.close();
+  });
+
+  it("tells Home Assistant the credentials have a problem while it waits", async () => {
+    assert.equal(bridge.exitCode, null, `bridge exited early:\n${bridge.output}`);
+    await assertCredentialsProblemPublished(broker);
+    const status = await getStatus(bridge);
+    assert.equal(status.mqttConnected, true);
+    assert.equal(status.homeAssistant.credentialsProblem, true);
+  });
+});
+
+describe("startup with credentials but no broker", { skip: hasDotEnv && "a .env file is present" }, () => {
+  let bridge;
+
+  before(async () => {
+    bridge = await startBridge({
+      nodeArgs: ["--require", path.join(__dirname, "fixtures", "cognito-rejects-login.js")],
+      extraEnv: { MYRIDE_EMAIL: "parent@example.com", MYRIDE_PASSWORD: "pw" },
+      readyText: "No MQTT broker set",
+    });
+    // The bridge exits right after printing it.
+    const deadline = Date.now() + 5_000;
+    while (bridge.exitCode === null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  });
+
+  after(() => stopBridge(bridge));
+
+  it("exits before signing in, naming the missing setting", () => {
+    assert.equal(bridge.exitCode, 1, bridge.output);
+    assert.ok(bridge.output.includes("Set MQTT_BROKER"), bridge.output);
+    assert.ok(!bridge.output.includes("[fake-cognito]"), "must not sign in without a broker");
   });
 });

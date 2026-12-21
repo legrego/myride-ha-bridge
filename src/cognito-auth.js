@@ -3,14 +3,17 @@
  *
  * Two ways in, both against the public web-app client (no client secret):
  *
- *   1. EMAIL + PASSWORD (USER_PASSWORD_AUTH): the bridge signs in itself and signs
- *      in again whenever the refresh token expires. The client has this flow
- *      enabled (SRP, CUSTOM_AUTH and USER_AUTH are off) — see
- *      docs/research/2026-10-28-credential-bootstrap.md. Tyler may turn it off,
- *      so a captured refresh token remains the fallback.
+ *   1. CAPTURED REFRESH TOKEN: the user logs in at myridek12.tylerapp.com and
+ *      copies the refresh token out of the web app (capture-tokens.js). Since
+ *      2026-12-19 this is the only way in.
  *
- *   2. CAPTURED REFRESH TOKEN: the user logs in at myridek12.tylerapp.com and
- *      copies the refresh token out of the web app (capture-tokens.js).
+ *   2. EMAIL + PASSWORD (USER_PASSWORD_AUTH): the bridge signs in itself and signs
+ *      in again whenever the refresh token expires. The client had this flow
+ *      enabled from at least 2026-10-28 (see
+ *      docs/research/2026-10-28-credential-bootstrap.md). By 2026-12-19 Tyler had
+ *      turned it off, along with every other sign-in flow but REFRESH_TOKEN_AUTH.
+ *      The code stays in case it comes back: it costs one request per refresh
+ *      token, and login() marks a turned-off flow `flowDisabled`.
  *
  * Either way the bridge then renews the access token with REFRESH_TOKEN_AUTH.
  *
@@ -18,7 +21,9 @@
  *   - User Pool:  us-east-1_sfRczsC0e
  *   - Client ID:  3c5382gsq7g13djnejo98p2d98
  *   - Region:     us-east-1
- *   - Token TTL:  60 min (access), 30 days (refresh, default)
+ *   - Token TTL:  60 min (access); refresh set by Tyler (Cognito's default is 30
+ *                 days, unverified for MyRide). The bridge logs a session's age
+ *                 when its refresh token stops working.
  */
 
 // Cognito errors from USER_PASSWORD_AUTH that the same credentials will always get
@@ -30,6 +35,16 @@ const PERMANENT_LOGIN_ERRORS = [
   "PasswordResetRequiredException",
   "InvalidParameterException",     // e.g. USER_PASSWORD_AUTH turned off for the client
 ];
+
+/**
+ * Whether a failed sign-in means the client doesn't offer the flow at all, as
+ * opposed to rejecting this account. Cognito checks this before it looks at the
+ * user, answering e.g. "USER_PASSWORD_AUTH flow not enabled for this client".
+ */
+function isFlowDisabled(err) {
+  return (err.cognitoType || "").includes("InvalidParameterException") &&
+    /not enabled/i.test(err.cognitoMessage || "");
+}
 
 /** The access/ID tokens and access-token expiry from an InitiateAuth response. */
 function tokensFrom(data) {
@@ -49,6 +64,9 @@ function tokensFrom(data) {
     accessToken: result.AccessToken,
     idToken: result.IdToken,
     expiresIn: payload.exp, // Unix timestamp of expiration
+    // When the user signed in (Unix seconds). Refreshing keeps it, so it dates the
+    // session a refresh token belongs to. Null if the token doesn't carry it.
+    authTime: Number.isFinite(payload.auth_time) ? payload.auth_time : null,
   };
 }
 
@@ -97,11 +115,12 @@ class CognitoAuth {
    * Errors that retrying the same credentials can't fix (wrong password, unknown
    * or disabled user, the flow turned off, a challenge such as MFA or a forced
    * password change) carry `credentialsRejected` and `tokenExpired`, so callers
-   * route them into the same idle path as an expired refresh token.
+   * route them into the same idle path as an expired refresh token. A turned-off
+   * flow also carries `flowDisabled`: no email and password would work.
    *
    * @param {string} username — MyRide account email
    * @param {string} password
-   * @returns {Promise<{accessToken: string, idToken: string, refreshToken: string, expiresIn: number}>}
+   * @returns {Promise<{accessToken: string, idToken: string, refreshToken: string, expiresIn: number, authTime: number|null}>}
    */
   async login(username, password) {
     let data;
@@ -114,6 +133,7 @@ class CognitoAuth {
       const rejected = PERMANENT_LOGIN_ERRORS.some((t) => (err.cognitoType || "").includes(t));
       err.credentialsRejected = rejected;
       err.tokenExpired = rejected;
+      err.flowDisabled = isFlowDisabled(err);
       throw err;
     }
 
@@ -208,6 +228,9 @@ class PasswordLogin {
     this.username = username || null;
     this.password = password || null;
     this.rejection = null; // message of the error that rejected the credentials
+    // The rejection was MyRide not offering email/password sign-in at all, so
+    // the credentials themselves may be fine.
+    this.flowDisabled = false;
     this._inFlight = null;
   }
 
@@ -225,15 +248,21 @@ class PasswordLogin {
   login() {
     if (!this.configured) return Promise.reject(new Error("No MyRide email and password configured"));
     if (this.rejection) {
-      const err = new Error(`MyRide rejected the email and password: ${this.rejection}`);
+      const err = new Error(this.flowDisabled
+        ? `MyRide doesn't accept email and password sign-in: ${this.rejection}`
+        : `MyRide rejected the email and password: ${this.rejection}`);
       err.credentialsRejected = true;
       err.tokenExpired = true;
+      err.flowDisabled = this.flowDisabled;
       return Promise.reject(err);
     }
     if (!this._inFlight) {
       this._inFlight = this.auth.login(this.username, this.password)
         .catch((err) => {
-          if (err.credentialsRejected) this.rejection = err.message;
+          if (err.credentialsRejected) {
+            this.rejection = err.message;
+            this.flowDisabled = Boolean(err.flowDisabled);
+          }
           throw err;
         })
         .finally(() => { this._inFlight = null; });
@@ -244,6 +273,7 @@ class PasswordLogin {
   /** Allow another attempt with the same credentials. */
   reset() {
     this.rejection = null;
+    this.flowDisabled = false;
   }
 }
 

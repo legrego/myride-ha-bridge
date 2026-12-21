@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- MyRide stopped accepting email and password sign-in on 2026-12-19, for every
+  district. Setup now starts with pasting a refresh token on the **School Bus**
+  page. The email and password options stay, and the app tries them once when its
+  token stops working, in case MyRide allows them again.
+- When MyRide refuses email and password sign-in altogether, the app now says so
+  (**Not accepted**) and opens the token form. It no longer asks you to correct a
+  password that isn't wrong, or to restart, which can't help.
+
+### Fixed
+
+- When sign-in failed as the app started, Home Assistant showed every MyRide entity
+  as unavailable, including the credentials sensor. The app now connects to MQTT
+  before it signs in, so `binary_sensor.myride_bridge_credentials` turns on as
+  intended. It also turns on while no token has been set yet.
+
+### Added
+
+- The **Setup** tab shows when the current sign-in session began. When a refresh
+  token stops working, the log says how long its session lasted.
+
 ## 1.5.1
 
 ### Fixed

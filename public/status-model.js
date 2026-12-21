@@ -46,6 +46,20 @@
     }
   }
 
+  // Date and wall-clock time of an instant in the district time zone.
+  function fmtDateTime(iso, timeZone) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (isNaN(d)) return "—";
+    const opts = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: timeZone || undefined };
+    try {
+      return d.toLocaleString([], opts);
+    } catch {
+      delete opts.timeZone;
+      return d.toLocaleString([], opts);
+    }
+  }
+
   // A district-local "HH:MM" (from the schedule) in the viewer's time style.
   function fmtClock(hhmm) {
     if (!hhmm) return "—";
@@ -103,6 +117,29 @@
 
   function credentialsProblem(s) {
     return Boolean(s.tokenMissing || s.tokenExpired);
+  }
+
+  // MyRide answered the email and password by not offering that sign-in at all
+  // (it turned USER_PASSWORD_AUTH off), so correcting them can't help.
+  function passwordFlowDisabled(s) {
+    return Boolean(s.login && s.login.rejected && s.login.flowDisabled);
+  }
+
+  // Only a refresh token can get the bridge signed in: nothing is set up, or the
+  // sign-in stopped working with no email and password that could still work.
+  function needsToken(s) {
+    if (s.simulate) return false;
+    if (s.tokenMissing) return true;
+    return Boolean(s.tokenExpired && (!(s.signIn && s.signIn.passwordConfigured) || passwordFlowDisabled(s)));
+  }
+
+  // The sign-in status for the Setup tab.
+  function signInStatusLabel(s) {
+    if (s.simulate) return "Simulated";
+    if (s.tokenMissing) return "Not set up";
+    if (passwordFlowDisabled(s)) return "MyRide no longer accepts email and password";
+    if (s.login && s.login.rejected) return "Rejected: " + s.login.rejected;
+    return s.tokenExpired ? "Expired" : "Signed in";
   }
 
   // ── Students and runs ─────────────────────────────────────────────────
@@ -234,7 +271,8 @@
     const rows = [["Method", method]];
     if (si.renewedAt) rows.push(["Access token", "Renewed " + fmtTime(si.renewedAt, tz) + (si.nextRenewalAt ? " · next " + fmtTime(si.nextRenewalAt, tz) : "")]);
     else if (s.tokenExpiresAt && !s.tokenExpired) rows.push(["Access token", "Expires " + fmtTime(s.tokenExpiresAt, tz)]);
-    if (si.method === "password") rows.push(["Refresh token", "Kept in memory, not saved to disk"]);
+    if (si.method === "password" && !s.tokenExpired) rows.push(["Refresh token", "Kept in memory, not saved to disk"]);
+    if (si.sessionStartedAt) rows.push(["Session started", fmtDateTime(si.sessionStartedAt, tz) + " (" + ago(si.sessionStartedAt, nowMs) + ")"]);
     if (si.tenant) rows.push(["District", (si.tenant.source === "configured" ? "Set in the configuration · " : "Detected from sign-in · ") + si.tenant.id]);
     const step = { id: "signin", name: "MyRide sign-in", rows };
     if (s.simulate) {
@@ -242,9 +280,19 @@
     }
     if (s.tokenMissing) {
       return Object.assign(step, {
-        tone: "error", state: "Not set up", detail: "No email and password or token",
-        explain: "Set " + credentialsWhere(s) + ". " + applyWhere(s) + " Or paste a refresh token on the Setup tab.",
-        action: configAction(s) || gotoAction("setup", "Go to Setup", true),
+        tone: "error", state: "Not set up", detail: "No refresh token",
+        explain: "Paste a refresh token from the MyRide web app on the Setup tab (no restart needed).",
+        action: gotoAction("setup", "Go to Setup", true),
+      });
+    }
+    if (passwordFlowDisabled(s)) {
+      rows.push(["MyRide said", rejected]);
+      return Object.assign(step, {
+        tone: "error", state: "Not accepted",
+        detail: "MyRide no longer accepts email and password sign-in",
+        explain: "This is a change on MyRide’s side, not a problem with your email or password, and restarting won’t help. " +
+          "Paste a refresh token from the MyRide web app on the Setup tab (no restart needed).",
+        action: gotoAction("setup", "Go to Setup", true),
       });
     }
     if (rejected) {
@@ -258,7 +306,7 @@
     if (s.tokenExpired) {
       return Object.assign(step, {
         tone: "error", state: "Expired", detail: "The refresh token no longer works",
-        explain: "Set " + credentialsWhere(s) + " so the bridge can sign in itself, or paste a new refresh token on the Setup tab (no restart needed).",
+        explain: "Paste a new refresh token from the MyRide web app on the Setup tab (no restart needed).",
         action: gotoAction("setup", "Go to Setup", true),
       });
     }
@@ -271,7 +319,7 @@
       explain: si.method === "password"
         ? "The bridge signs in with " + credentialsWhere(s) + " and renews its access token every 50 minutes."
         : si.method === "access-token"
-          ? "A raw access token expires after an hour. Set " + credentialsWhere(s) + " for continuous operation."
+          ? "A raw access token expires after an hour. Paste a refresh token on the Setup tab for continuous operation."
           : "The bridge renews its access token from the refresh token every 50 minutes.",
     });
   }
@@ -474,11 +522,13 @@
           tone: "error",
           chip: "Action needed",
           title: s.tokenMissing ? "Set up the MyRide sign-in"
-            : rejected ? "Action needed: MyRide rejected the email and password"
-              : "Action needed: the MyRide sign-in expired",
-          sub: s.tokenMissing ? "Add your MyRide email and password (" + credentialsWhere(s) + "), or paste a refresh token on the Setup tab."
-            : rejected ? "Tracking is stopped. So the MyRide account doesn’t get locked, the bridge won’t try these credentials again until they change."
-              : "Tracking is stopped until the bridge gets a working sign-in.",
+            : passwordFlowDisabled(s) ? "Action needed: MyRide no longer accepts email and password sign-in"
+              : rejected ? "Action needed: MyRide rejected the email and password"
+                : "Action needed: the MyRide sign-in expired",
+          sub: s.tokenMissing ? "Paste a refresh token from the MyRide web app on the Setup tab."
+            : passwordFlowDisabled(s) ? "Tracking is stopped. Paste a refresh token from the MyRide web app on the Setup tab; no restart needed."
+              : rejected ? "Tracking is stopped. So the MyRide account doesn’t get locked, the bridge won’t try these credentials again until they change."
+                : "Tracking is stopped until the bridge gets a working sign-in.",
           action: bad.action,
         };
       }
@@ -517,12 +567,15 @@
     METHOD_LABELS,
     MQTT_DEVICES_URL,
     fmtTime,
+    fmtDateTime,
     fmtClock,
     ago,
     plural,
     isoOf,
     clockMinutes,
     isAddon,
+    needsToken,
+    signInStatusLabel,
     rosterStale,
     runPhase,
     todayRows,

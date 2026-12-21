@@ -113,9 +113,11 @@ describe("UI (GET /)", () => {
   it("reads the simulate flag and the credential state from status", async () => {
     const { body } = await getRoot();
     assert.ok(body.includes("s.simulate"));
-    assert.ok(body.includes("s.tokenExpired"));
     assert.ok(body.includes("s.tokenMissing"));
-    assert.ok(body.includes("s.login && s.login.rejected"));
+    // The sign-in status and when to open the token form come from status-model.js,
+    // where status-model.test.js covers them.
+    assert.ok(body.includes("M.signInStatusLabel(s)"));
+    assert.ok(body.includes("M.needsToken(s)"));
   });
 
   it("says where settings change, by runtime", async () => {

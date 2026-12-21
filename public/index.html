@@ -346,10 +346,10 @@
             <p class="help" id="signin-help"></p>
             <span id="signin-action"></span>
             <details id="token-sections">
-              <summary>Advanced: use a refresh token instead</summary>
+              <summary>Paste a refresh token</summary>
               <form id="token-form">
-                <p class="help">Only needed if you don't want to store a password. A saved token is tried
-                  before the email and password.</p>
+                <p class="help">How the bridge signs in to MyRide. A saved token is used until it stops working,
+                  then the bridge tries the email and password, if set.</p>
                 <label for="token-input">Refresh token</label>
                 <textarea id="token-input" placeholder="Paste refresh token here…" autocomplete="off"
                   spellcheck="false"></textarea>
@@ -668,20 +668,20 @@
 
     function renderSetup(s) {
       const si = s.signIn || {};
-      const rejected = s.login && s.login.rejected;
       const rows = [
         ['Method', METHOD_LABELS[si.method] || 'Not configured'],
-        ['Status', s.simulate ? 'Simulated' : s.tokenMissing ? 'Not set up' : rejected ? 'Rejected: ' + rejected : s.tokenExpired ? 'Expired' : 'Signed in'],
+        ['Status', M.signInStatusLabel(s)],
       ];
       if (si.tenant) rows.push(['District', si.tenant.id + (si.tenant.source === 'token' ? ' (from sign-in)' : ' (configured)')]);
       $('signin-rows').innerHTML = kvRows(rows);
-      $('signin-help').textContent = isAddon(s)
-        ? 'The email and password are the myride_email and myride_password options on the add-on’s Configuration tab. Saving there restarts the add-on.'
-        : 'The email and password come from the MYRIDE_EMAIL and MYRIDE_PASSWORD environment variables. Change them and restart the container.';
+      $('signin-help').textContent = 'MyRide stopped accepting email and password sign-in in December 2026, so use a refresh token (below). ' +
+        (isAddon(s)
+          ? 'The email and password are the myride_email and myride_password options on the add-on’s Configuration tab. Saving there restarts the add-on.'
+          : 'The email and password come from the MYRIDE_EMAIL and MYRIDE_PASSWORD environment variables. Change them and restart the container.');
       $('signin-action').innerHTML = configLink(s);
 
-      // First run (or a dead token with no password to fall back on): open the token form.
-      if ((s.tokenMissing || (s.tokenExpired && !si.passwordConfigured)) && !tokenFormOpenedForSetup) {
+      // First run, or a dead sign-in that only a token can fix: open the token form.
+      if (M.needsToken(s) && !tokenFormOpenedForSetup) {
         tokenFormOpenedForSetup = true;
         $('token-sections').open = true;
       }

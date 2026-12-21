@@ -2,8 +2,10 @@ configuration:
   myride_email:
     name: MyRide email
     description: >-
-      The email (or username) you use to sign in to MyRide K-12. With the
-      password set, the app signs in itself and you don't need a refresh token.
+      The email (or username) you use to sign in to MyRide K-12. MyRide stopped
+      accepting email and password sign-in on 2026-12-19, so paste a refresh token
+      on the School Bus page instead. If set, the app tries these once when its
+      token stops working, in case MyRide allows it again.
   myride_password:
     name: MyRide password
     description: >-
@@ -17,9 +19,9 @@ configuration:
   refresh_token:
     name: Refresh token
     description: >-
-      Optional. Not needed when the MyRide email and password are set. Otherwise
-      you usually paste the token on the School Bus page instead (see the
-      Documentation tab). A token pasted there takes precedence over this option.
+      Optional. You usually paste the token on the School Bus page instead (see
+      the Documentation tab). A token pasted there takes precedence over this
+      option.
   timezone:
     name: District time zone
     description: >-
