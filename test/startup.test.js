@@ -98,12 +98,26 @@ async function waitForPublish(broker, topic, payload) {
 
 /** Assert the bridge told Home Assistant it is online with a credentials problem. */
 async function assertCredentialsProblemPublished(broker) {
-  const online = await waitForPublish(broker, "myride/bridge/status", "online");
+  const online = await waitForPublish(broker, "myride/bridge/connection", "online");
   assert.ok(online, `no "online" status; published: ${JSON.stringify(broker.published)}`);
-  assert.ok(
-    broker.published.some((p) => p.topic === "homeassistant/binary_sensor/myride_bridge_credentials/config"),
-    "no credentials sensor discovery"
-  );
+  assert.ok(await waitForPublish(broker, "myride/bridge/position_stream", "None"));
+  const discovery = broker.published.find((p) => p.topic === "homeassistant/binary_sensor/myride_bridge_credentials/config");
+  assert.equal(JSON.parse(discovery.payload).availability.topic, online.topic);
+  assert.equal(online.retain, true);
+  // Replay over a prior healthy run. Legacy student configs only know bridge/status.
+  const retained = new Map([
+    ["myride/bridge/status", "online"],
+    ["myride/bridge/position_stream", "ON"],
+    ["myride/student/123/feed_live", "ON"],
+  ]);
+  for (const { topic, payload, retain } of broker.published) {
+    if (retain) retained.set(topic, payload);
+    if (topic === online.topic) assert.equal(retained.get("myride/bridge/status"), "offline");
+    if (retained.get("myride/student/123/feed_live") === "ON" && topic === "myride/bridge/status") {
+      assert.equal(payload, "offline", "stale feed became available");
+    }
+  }
+  assert.equal(retained.get("myride/bridge/position_stream"), "None");
   const problem = await waitForPublish(broker, "myride/bridge/credentials", "ON");
   assert.ok(problem, `credentials sensor not ON; published: ${JSON.stringify(broker.published)}`);
   assert.equal(problem.retain, true);
@@ -267,6 +281,32 @@ describe("startup when MyRide doesn't accept email and password sign-in", { skip
 
   it("tells Home Assistant the credentials have a problem", async () => {
     await assertCredentialsProblemPublished(broker);
+  });
+});
+
+describe("token recovery", { skip: hasDotEnv && "a .env file is present" }, () => {
+  it("starts tracking after sign-in and clears the prior session date on token replacement", async (t) => {
+    const broker = await startFakeBroker();
+    const bridge = await startBridge({
+      nodeArgs: ["--require", path.join(__dirname, "fixtures", "fake-myride-session.js")],
+      extraEnv: {
+        MYRIDE_TENANT_ID: "11111111-1111-1111-1111-111111111111",
+        MQTT_BROKER: "127.0.0.1", MQTT_PORT: String(broker.port),
+      },
+      readyText: "Waiting for a refresh token",
+    });
+    t.after(async () => {
+      await stopBridge(bridge);
+      await broker.close();
+    });
+    async function submit(body) {
+      const res = await fetch(`http://127.0.0.1:${bridge.port}/token`, { method: "POST", body });
+      assert.equal(res.status, 200, await res.text());
+      return (await getStatus(bridge)).signIn.sessionStartedAt;
+    }
+    assert.equal(await submit("dated"), new Date(1700000000000).toISOString());
+    assert.ok(await waitForPublish(broker, "myride/bridge/status", "online"), bridge.output);
+    assert.equal(await submit("undated"), null);
   });
 });
 

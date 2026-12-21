@@ -263,6 +263,11 @@
 
   // ── Steps: MyRide sign-in → students → stream → MQTT → Home Assistant ──
 
+  function sessionRows(s, nowMs) {
+    const started = s.signIn && s.signIn.sessionStartedAt;
+    return started ? [["Session started", fmtDateTime(started, s.timeZone) + " (" + ago(started, nowMs) + ")"]] : [];
+  }
+
   function signInStep(s, nowMs) {
     const si = s.signIn || {};
     const tz = s.timeZone;
@@ -272,7 +277,7 @@
     if (si.renewedAt) rows.push(["Access token", "Renewed " + fmtTime(si.renewedAt, tz) + (si.nextRenewalAt ? " · next " + fmtTime(si.nextRenewalAt, tz) : "")]);
     else if (s.tokenExpiresAt && !s.tokenExpired) rows.push(["Access token", "Expires " + fmtTime(s.tokenExpiresAt, tz)]);
     if (si.method === "password" && !s.tokenExpired) rows.push(["Refresh token", "Kept in memory, not saved to disk"]);
-    if (si.sessionStartedAt) rows.push(["Session started", fmtDateTime(si.sessionStartedAt, tz) + " (" + ago(si.sessionStartedAt, nowMs) + ")"]);
+    rows.push(...sessionRows(s, nowMs));
     if (si.tenant) rows.push(["District", (si.tenant.source === "configured" ? "Set in the configuration · " : "Detected from sign-in · ") + si.tenant.id]);
     const step = { id: "signin", name: "MyRide sign-in", rows };
     if (s.simulate) {
@@ -576,6 +581,7 @@
     isAddon,
     needsToken,
     signInStatusLabel,
+    sessionRows,
     rosterStale,
     runPhase,
     todayRows,

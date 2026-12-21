@@ -271,6 +271,7 @@ async function runSimulation({ port, tokenFile, mqtt }) {
         busToStudents.set(activeBus, list);
       }
     }
+    mqttBridge.setTracking(true);
     for (const bus of snapshot.activeBuses) {
       mqttBridge.clearBusDiscovery(bus);
     }

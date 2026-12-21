@@ -671,6 +671,7 @@
       const rows = [
         ['Method', METHOD_LABELS[si.method] || 'Not configured'],
         ['Status', M.signInStatusLabel(s)],
+        ...M.sessionRows(s, Date.now()),
       ];
       if (si.tenant) rows.push(['District', si.tenant.id + (si.tenant.source === 'token' ? ' (from sign-in)' : ' (configured)')]);
       $('signin-rows').innerHTML = kvRows(rows);

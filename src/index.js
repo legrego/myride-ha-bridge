@@ -281,7 +281,8 @@ async function renewAccessToken() {
       const tokens = await auth.refresh(config.myride.refreshToken);
       currentAccessToken = tokens.accessToken;
       tokenExpiresAt = tokens.expiresIn;
-      noteSession(tokens);
+      // A renewal is still the same session, even if this JWT omits auth_time.
+      if (tokens.authTime != null) noteSession(tokens);
       console.log(
         `[Auth] Token refreshed, expires at ${new Date(tokenExpiresAt * 1000).toLocaleTimeString()}`
       );
@@ -325,7 +326,7 @@ function credentialsProblem() {
 
 /** Record when the session behind the current tokens began (their auth_time). */
 function noteSession(tokens) {
-  if (tokens.authTime) signIn.sessionStartedAtMs = tokens.authTime * 1000;
+  signIn.sessionStartedAtMs = tokens.authTime == null ? null : tokens.authTime * 1000;
 }
 
 /**
@@ -423,6 +424,7 @@ let allowedBuses = config.busFilter ? new Set([config.busFilter]) : null;
 async function handleTokenExpired() {
   if (refreshTokenExpired) return; // already handled
   refreshTokenExpired = true;
+  mqttBridge?.setTracking(false);
   signIn.rejectedAtMs = Date.now();
   const age = sessionAge();
   eventLog.add(
@@ -707,7 +709,7 @@ function streamStatus(nowMs) {
 }
 
 function publishStreamHealth(nowMs) {
-  if (mqttBridge) mqttBridge.publishStreamHealth(streamStatus(nowMs), lastFrameAnyMs, nowMs);
+  if (mqttBridge && !refreshTokenExpired) mqttBridge.publishStreamHealth(streamStatus(nowMs), lastFrameAnyMs, nowMs);
 }
 
 /**
@@ -914,6 +916,7 @@ async function connectMqtt() {
   mqttBridge.publishCredentialStatusDiscovery();
   if (credentialsProblem()) mqttBridge.publishCredentialStatus(true);
   mqttBridge.publishStreamHealthDiscovery();
+  publishStreamHealth(Date.now());
   return mqttBridge;
 }
 
@@ -975,6 +978,7 @@ async function startBridge() {
       lastWatchedLabel = label;
     }
     const decision = streamSupervisor.setWatchedBuses(watched, Date.now());
+    mqttBridge.setTracking(true);
     if (decision) reconnectSignalR(decision.reason, describeRunsChanged(decision.detail));
     // One-time migration: remove legacy per-bus entities from HA
     for (const bus of snapshot.activeBuses) {

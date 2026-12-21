@@ -17,7 +17,10 @@
 - When sign-in failed as the app started, Home Assistant showed every MyRide entity
   as unavailable, including the credentials sensor. The app now connects to MQTT
   before it signs in, so `binary_sensor.myride_bridge_credentials` turns on as
-  intended. It also turns on while no token has been set yet.
+  intended. It also turns on while no token has been set yet. Student and stream
+  entities stay unavailable until the app reads a fresh roster. If you monitor
+  MQTT directly, use `myride/bridge/connection` for the connection’s last will
+  and `myride/bridge/status` for tracking availability.
 
 ### Added
 
