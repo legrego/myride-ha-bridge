@@ -52,6 +52,22 @@ describe("CognitoAuth", () => {
       assert.equal(result.expiresIn, 1700000000);
     });
 
+    it("returns when the session began (auth_time), or null without it", async () => {
+      const accessToken = fakeJwt({ exp: 1700000000, auth_time: 1699400000 });
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({ AuthenticationResult: { AccessToken: accessToken, IdToken: "id" } }),
+      });
+      assert.equal((await auth.refresh("rt")).authTime, 1699400000);
+
+      const noAuthTime = fakeJwt({ exp: 1700000000 });
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({ AuthenticationResult: { AccessToken: noAuthTime, IdToken: "id" } }),
+      });
+      assert.equal((await auth.refresh("rt")).authTime, null);
+    });
+
     it("sends correct request to Cognito endpoint", async () => {
       let capturedUrl, capturedOpts;
       const accessToken = fakeJwt({ exp: 999 });
@@ -204,7 +220,7 @@ describe("CognitoAuth", () => {
         AuthParameters: { USERNAME: "parent@example.com", PASSWORD: "pw" },
       });
       assert.equal(capturedTarget, "AWSCognitoIdentityProviderService.InitiateAuth");
-      assert.deepEqual(result, { accessToken, idToken: "id", refreshToken: "rt", expiresIn: 1700000000 });
+      assert.deepEqual(result, { accessToken, idToken: "id", refreshToken: "rt", expiresIn: 1700000000, authTime: null });
     });
 
     for (const [type, message] of [
@@ -225,6 +241,28 @@ describe("CognitoAuth", () => {
         });
       });
     }
+
+    it("marks a turned-off USER_PASSWORD_AUTH flow as flowDisabled", async () => {
+      globalThis.fetch = cognitoError(400, "InvalidParameterException", "USER_PASSWORD_AUTH flow not enabled for this client");
+      await assert.rejects(auth.login("u", "p"), (err) => {
+        assert.equal(err.flowDisabled, true);
+        assert.equal(err.credentialsRejected, true);
+        return true;
+      });
+    });
+
+    it("doesn't mark other rejections as flowDisabled", async () => {
+      for (const [type, message] of [
+        ["NotAuthorizedException", "Incorrect username or password."],
+        ["InvalidParameterException", "Missing required parameter USERNAME"],
+      ]) {
+        globalThis.fetch = cognitoError(400, type, message);
+        await assert.rejects(auth.login("u", "p"), (err) => {
+          assert.equal(err.flowDisabled, false, message);
+          return true;
+        });
+      }
+    });
 
     it("treats throttling, server and network errors as transient", async () => {
       for (const fetchImpl of [
@@ -359,6 +397,35 @@ describe("PasswordLogin", () => {
     assert.equal(login.available, true);
     assert.deepEqual(await login.login(), TOKENS);
     assert.equal(auth.calls.length, 2);
+  });
+
+  it("remembers that MyRide turned the flow off, until reset()", async () => {
+    const flowOff = rejected("USER_PASSWORD_AUTH flow not enabled for this client");
+    flowOff.flowDisabled = true;
+    const auth = fakeAuth(flowOff, TOKENS);
+    const login = new PasswordLogin({ auth, username: "u", password: "p" });
+
+    await assert.rejects(login.login(), /flow not enabled/);
+    assert.equal(login.flowDisabled, true);
+
+    // Later attempts say so without contacting Cognito.
+    await assert.rejects(login.login(), (err) => {
+      assert.equal(err.flowDisabled, true);
+      assert.equal(err.tokenExpired, true);
+      assert.match(err.message, /doesn't accept email and password sign-in/);
+      return true;
+    });
+    assert.equal(auth.calls.length, 1);
+
+    login.reset();
+    assert.equal(login.flowDisabled, false);
+    assert.deepEqual(await login.login(), TOKENS);
+  });
+
+  it("doesn't call a wrong password a turned-off flow", async () => {
+    const login = new PasswordLogin({ auth: fakeAuth(rejected()), username: "u", password: "p" });
+    await assert.rejects(login.login());
+    assert.equal(login.flowDisabled, false);
   });
 
   it("keeps trying after a transient failure", async () => {

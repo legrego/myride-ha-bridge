@@ -232,5 +232,71 @@ describe("status model", () => {
       assert.equal(st.action, null);
       assert.match(st.explain, /MYRIDE_EMAIL and MYRIDE_PASSWORD environment variables/);
     });
+
+    describe("when MyRide no longer accepts email and password sign-in", () => {
+      const FLOW_OFF = "Cognito USER_PASSWORD_AUTH failed (400): USER_PASSWORD_AUTH flow not enabled for this client";
+      const flowOff = (overrides = {}) => healthy({
+        runtime: "addon", configUrl: "/config/app/a0d7b954_myride_bridge/config", tokenExpired: true,
+        login: { rejected: FLOW_OFF, flowDisabled: true },
+        signIn: { method: "password", passwordConfigured: true, rejectedAt: iso(ago(60)) },
+        ...overrides,
+      });
+
+      it("sends the user to paste a token, not to correct the password", () => {
+        const st = step(flowOff(), "signin");
+        assert.equal(st.state, "Not accepted");
+        assert.deepEqual(st.action, { type: "goto", tab: "setup", label: "Go to Setup", primary: true });
+        assert.match(st.explain, /not a problem with your email or password/);
+        assert.doesNotMatch(st.explain, /Correct/);
+        assert.ok(st.rows.some(([k, v]) => k === "MyRide said" && v === FLOW_OFF));
+      });
+
+      it("says so in the verdict", () => {
+        const v = verdict(flowOff());
+        assert.match(v.title, /no longer accepts email and password/);
+        assert.match(v.sub, /refresh token/);
+      });
+
+      it("labels the Setup tab's status", () => {
+        assert.equal(M.signInStatusLabel(flowOff()), "MyRide no longer accepts email and password");
+      });
+
+      it("opens the token form even though a password is set", () => {
+        assert.equal(M.needsToken(flowOff()), true);
+      });
+    });
+
+    describe("needsToken", () => {
+      it("is true with nothing set up", () => {
+        assert.equal(M.needsToken(healthy({ tokenMissing: true, tokenExpired: false })), true);
+      });
+
+      it("is true for an expired token with no password to fall back on", () => {
+        assert.equal(M.needsToken(healthy({ tokenExpired: true, signIn: { method: "refresh-token", passwordConfigured: false } })), true);
+      });
+
+      it("is false for a wrong password, which correcting can fix", () => {
+        const s = healthy({ tokenExpired: true, login: { rejected: "Incorrect username or password.", flowDisabled: false }, signIn: { method: "password", passwordConfigured: true } });
+        assert.equal(M.needsToken(s), false);
+      });
+
+      it("is false while signed in", () => {
+        assert.equal(M.needsToken(healthy()), false);
+      });
+    });
+
+    it("shows when the session began", () => {
+      const s = healthy({ signIn: { method: "refresh-token", renewedAt: iso(ago(600)), sessionStartedAt: iso(ago(3 * 86400)) } });
+      const row = step(s, "signin").rows.find(([k]) => k === "Session started");
+      assert.ok(row, "Session started row");
+      assert.match(row[1], /\(3 d ago\)$/);
+    });
+
+    it("points a missing sign-in at the token, not the password", () => {
+      const st = step(healthy({ tokenMissing: true, signIn: {} }), "signin");
+      assert.equal(st.state, "Not set up");
+      assert.match(st.explain, /refresh token/);
+      assert.doesNotMatch(st.explain, /password/);
+    });
   });
 });

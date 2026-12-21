@@ -113,9 +113,28 @@ describe("UI (GET /)", () => {
   it("reads the simulate flag and the credential state from status", async () => {
     const { body } = await getRoot();
     assert.ok(body.includes("s.simulate"));
-    assert.ok(body.includes("s.tokenExpired"));
     assert.ok(body.includes("s.tokenMissing"));
-    assert.ok(body.includes("s.login && s.login.rejected"));
+    // The sign-in status and when to open the token form come from status-model.js,
+    // where status-model.test.js covers them.
+    assert.ok(body.includes("M.signInStatusLabel(s)"));
+    assert.ok(body.includes("M.needsToken(s)"));
+  });
+
+  it("renders the session date and age in Setup only when known", async () => {
+    const { body } = await getRoot();
+    const source = body.match(/function renderSetup\(s\) \{[\s\S]*?\n    \}/)[0];
+    const M = require("../public/status-model");
+    const elements = {};
+    const render = require("node:vm").runInNewContext(`(${source})`, {
+      M, METHOD_LABELS: M.METHOD_LABELS, isAddon: M.isAddon,
+      $: (id) => elements[id] ||= {}, kvRows: (rows) => rows, configLink: () => "",
+    });
+    const started = new Date(Date.now() - 3 * 86400000).toISOString();
+    render({ signIn: { sessionStartedAt: started }, timeZone: "America/New_York" });
+    const rows = () => new Map(elements["signin-rows"].innerHTML);
+    assert.equal(rows().get("Session started"), M.fmtDateTime(started, "America/New_York") + " (3 d ago)");
+    render({ signIn: { sessionStartedAt: null } });
+    assert.equal(rows().has("Session started"), false);
   });
 
   it("says where settings change, by runtime", async () => {

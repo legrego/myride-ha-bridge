@@ -12,32 +12,20 @@ If you don't already use it, install and start the **Mosquitto broker** app. The
 **Settings → Devices & services**, add the **MQTT** integration that Home Assistant
 discovers. The bridge finds the broker by itself, so it needs no MQTT settings.
 
-### 2. Enter your MyRide login
-
-On the **Configuration** tab, enter your **MyRide email** and **MyRide password**
-(the ones you use on [myridek12.tylerapp.com](https://myridek12.tylerapp.com)), then
-select **Save**.
-
-Your password is stored on your Home Assistant host with the app's other settings.
-If you'd rather not store it, skip this step and use a token instead (step 3).
-
-### 3. Start the app
+### 2. Start the app
 
 On the **Info** tab, turn on **Show in sidebar** and **Watchdog**, then select
-**Start**. The bridge signs in to MyRide by itself, and signs in again whenever its
-sign-in expires.
+**Start**.
 
-If MyRide rejects the email and password, the bridge tries them only once (so it
-can't lock your account), and the **School Bus** page says MyRide rejected them.
-Correct them on the **Configuration** tab and restart the app.
+### 3. Paste a refresh token
 
-#### Using a refresh token instead of your password
+The bridge signs in to MyRide with a sign-in token (a *refresh token*) that you copy
+from the MyRide website. Do this on a computer with Chrome, Edge or Firefox. A phone
+won't work.
 
-Do this on a computer with Chrome, Edge or Firefox. A phone won't work.
-
-1. Open **School Bus** in the sidebar and go to the **Setup** tab. With no email and
-   password set, it opens **Advanced: use a refresh token instead** and the snippet
-   under **How do I get a refresh token?**. Select **Copy to clipboard**.
+1. Open **School Bus** in the sidebar and go to the **Setup** tab. It opens
+   **Paste a refresh token** and the snippet under **How do I get a refresh
+   token?**. Select **Copy to clipboard**.
 2. In a new tab, sign in at [myridek12.tylerapp.com](https://myridek12.tylerapp.com).
 3. Press **F12** (on a Mac, **⌥⌘J** in Chrome or Edge, **⌥⌘K** in Firefox) and select
    the **Console** tab.
@@ -45,6 +33,8 @@ Do this on a computer with Chrome, Edge or Firefox. A phone won't work.
    type `allow pasting`, press **Enter**, and paste again.
 5. The snippet prints your refresh token and copies it to your clipboard. Go back to
    **School Bus**, paste it into the box and select **Save token**.
+6. Close the MyRide tab rather than signing out. Signing out may end the session
+   the token belongs to.
 
 Within a few seconds the **Overview** tab says **Working**, and each student appears
 as a device under **Settings → Devices & services → MQTT**. The
@@ -54,26 +44,39 @@ where the bus last parked.
 The refresh token is a sign-in credential for your MyRide account, so don't share
 it. The bridge saves it in its own storage, so it survives restarts and updates.
 
+#### Why not my email and password?
+
+Until December 2026 the bridge could sign in with your MyRide email and password.
+Since 2026-12-19 MyRide no longer allows that kind of sign-in, for any district.
+The **MyRide email** and **MyRide password** options are still on the
+**Configuration** tab. When the token stops working, the bridge tries them once, in
+case MyRide allows it again. If MyRide refuses, the **School Bus** page says MyRide
+no longer accepts email and password sign-in. That isn't a problem with your
+password, and restarting won't help: paste a new token.
+
 ## When the token expires
 
-The bridge's sign-in (its refresh token) lasts about 30 days. With your email and
-password set, the bridge signs in again on its own.
+MyRide decides how long a refresh token lasts (Cognito's default is 30 days, but
+that hasn't been confirmed for MyRide). The **Setup** tab shows when the current
+sign-in session began, and when the token stops working the **Log** tab says how
+long it lasted.
 
-With a pasted token and no password, the bridge keeps running when it expires and
+When it expires, the bridge keeps running and
 `binary_sensor.myride_bridge_credentials` turns on. To fix it, copy a new token as
-in step 3; the snippet is on the **School Bus** page's **Setup** tab, under
-**Advanced: use a refresh token instead**. The bridge starts streaming again within
-seconds, with no restart.
+in step 3; the snippet is on the **School Bus** page's **Setup** tab, under **Paste
+a refresh token**. The bridge starts streaming again within seconds, with no
+restart.
 
 ## Options
 
-Only the MyRide email and password are needed for a normal setup.
+None are needed for a normal setup: paste a refresh token on the **School Bus** page
+instead.
 
 | Option | Description |
 |--------|-------------|
-| MyRide email, MyRide password | Your MyRide login. The bridge signs in with it, and again whenever its sign-in expires |
+| MyRide email, MyRide password | Your MyRide login. MyRide stopped accepting it on 2026-12-19; the bridge tries it once when its token stops working, in case that changes |
 | Tenant ID | Your district's MyRide ID. Read from your sign-in; set it only if the log says it couldn't find one |
-| Refresh token | Another way to give the bridge a token, not needed with the email and password (the bridge reads it at every start and doesn't save it). Once you submit a token on the status page, that one is used instead |
+| Refresh token | Another way to give the bridge a token; pasting it on the **School Bus** page is easier (the bridge reads this option at every start and doesn't save it). Once you submit a token on the status page, that one is used instead |
 | District time zone | Used to tell the AM run from the PM run. Leave empty to use your Home Assistant time zone |
 | Approach radius | Distance in meters at which "Approaching Stop" turns on (default 500) |
 | Bus filter | Optional: track only this bus (for example `BUS 042`) |
@@ -86,14 +89,16 @@ Only the MyRide email and password are needed for a normal setup.
   **Configuration** tab. Requests to `myridek12.tylerapi.com` in the browser's
   **Network** tab carry it in an `x-tenant-id` header.
 - **No devices:** set up the **MQTT** integration (step 1).
+- **Credentials show "Not accepted":** MyRide no longer accepts email and password
+  sign-in, for any district. It isn't a problem with your password, and restarting
+  won't help: paste a refresh token (step 3).
 - **Credentials show "Rejected":** MyRide refused the email and password; the
   **Log** tab has its reason. Check them by signing in at
   [myridek12.tylerapp.com](https://myridek12.tylerapp.com), correct them on the
   **Configuration** tab and restart the app. If MyRide asks your account for an
   extra step (a code or a new password), use a refresh token instead (step 3).
-- **Credentials show "Expired" or "Missing":** see
-  [When the token expires](#when-the-token-expires), or set the email and password
-  (step 2).
+- **Credentials show "Expired" or "Not set up":** see
+  [When the token expires](#when-the-token-expires), or paste a token (step 3).
 - **Moving from Docker or Portainer:** stop that container first, or two bridges
   publish to the same MQTT topics. Entity IDs stay the same.
 

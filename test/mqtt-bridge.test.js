@@ -6,6 +6,7 @@ const publishCalls = [];
 const subscribeCalls = [];
 const onHandlers = {};
 let endCallback;
+let will;
 
 const fakeMqttClient = {
   publish(...args) {
@@ -35,7 +36,7 @@ require.cache["mqtt"] = {
   filename: "mqtt",
   loaded: true,
   exports: {
-    connect: () => fakeMqttClient,
+    connect: (_, options) => { will = options.will; return fakeMqttClient; },
   },
 };
 
@@ -146,7 +147,8 @@ describe("MqttBridge", () => {
         assert.equal(cfg.entity_category, "diagnostic");
         assert.equal(cfg.has_entity_name, true);
         assert.equal(cfg.origin.name, "myride-ha-bridge");
-        assert.equal(cfg.availability.topic, "myride/bridge/status");
+        assert.equal(cfg.availability_mode, "all");
+        assert.deepEqual(cfg.availability.map((a) => a.topic), ["myride/bridge/connection", "myride/bridge/status"]);
       }
       const s = JSON.parse(stream[0][1]);
       assert.equal(s.unique_id, "myride_bridge_position_stream");
@@ -167,7 +169,8 @@ describe("MqttBridge", () => {
       const cred = JSON.parse(topicCalls("homeassistant/binary_sensor/myride_bridge_credentials/config")[0][1]);
       const stream = JSON.parse(topicCalls("homeassistant/binary_sensor/myride_bridge_position_stream/config")[0][1]);
       assert.deepEqual(stream.device, cred.device);
-      assert.deepEqual(stream.availability, cred.availability);
+      assert.deepEqual(stream.availability[0], cred.availability);
+      assert.deepEqual(will, { topic: cred.availability.topic, payload: "offline", retain: true });
     });
 
     it("publishes position_stream ON / OFF / None, retained, on change only", () => {
@@ -401,10 +404,10 @@ describe("MqttBridge", () => {
       assert.equal(publishCalls.length, 0);
     });
 
-    it("skips when currentRun is null", () => {
+    it("clears only the retained feed when starting on a no-run day", () => {
       publishCalls.length = 0;
       bridge.publishStudent({ uniqueId: "123", currentRun: null });
-      assert.equal(publishCalls.length, 0);
+      assert.deepEqual(publishCalls, [["myride/student/123/feed_live", "OFF", { retain: true }]]);
     });
 
     it("substitute discovery uses device_class: problem", () => {
@@ -1576,6 +1579,32 @@ describe("MqttBridge", () => {
       assert.equal(live.device_class, "connectivity");
       assert.equal(live.entity_category, "diagnostic");
       assert.equal(live.state_topic, "myride/student/900001/feed_live");
+    });
+
+    it("keeps data unavailable while idle and resets retained feed health before recovery", () => {
+      const status = () => topicCalls("myride/bridge/status").at(-1)[1];
+      const live = () => topicCalls("myride/student/900001/feed_live").at(-1)[1];
+      onHandlers.connect();
+      assert.equal(status(), "offline");
+      bridge.publishStudent(student);
+      assert.equal(live(), "OFF");
+      for (const [topic, payload] of publishCalls) {
+        if (!topic.endsWith("/config") || !payload) continue;
+        const cfg = JSON.parse(payload);
+        assert.equal(cfg.availability_mode, "all");
+        assert.deepEqual(cfg.availability.map((a) => a.topic), [will.topic, "myride/bridge/status"]);
+      }
+      bridge.setTracking(true);
+      bridge.publishStudentLocation(student, fix());
+      bridge.publishStreamHealth({ expected: true, live: true }, Date.now());
+      onHandlers.connect();
+      assert.equal(status(), "online");
+      assert.equal(live(), "ON");
+      bridge.setTracking(false);
+      onHandlers.connect();
+      assert.equal(status(), "offline");
+      assert.equal(live(), "OFF");
+      assert.equal(topicCalls("myride/bridge/position_stream").at(-1)[1], "None");
     });
 
     it("publishes the fix's GPS time and feed_live ON (retained) on each fix", () => {

@@ -198,6 +198,20 @@ class MqttBridge {
    */
   constructor({ broker, port = 1883, username, password, topicPrefix = "myride", approachRadiusMeters = 500, timeZone = DEFAULT_TIME_ZONE, onEvent = () => {} }) {
     this.topicPrefix = topicPrefix;
+    this.tracking = false;
+    this.connectionAvailability = {
+      topic: `${topicPrefix}/bridge/connection`,
+      payload_available: "online",
+      payload_not_available: "offline",
+    };
+    // Older discovery configs only listen to bridge/status. Keep that gate
+    // closed until the first roster, even before we know the student IDs.
+    this.trackingAvailability = {
+      availability_mode: "all",
+      availability: [this.connectionAvailability, {
+        ...this.connectionAvailability, topic: `${topicPrefix}/bridge/status`,
+      }],
+    };
     this.timeZone = timeZone || DEFAULT_TIME_ZONE;
     this.broker = broker.replace(/^mqtt:\/\//, "");
     this.port = port;
@@ -286,7 +300,7 @@ class MqttBridge {
       connectTimeout: 10_000,
       reconnectPeriod: 5_000,
       will: {
-        topic: `${topicPrefix}/bridge/status`,
+        topic: this.connectionAvailability.topic,
         payload: "offline",
         retain: true,
       },
@@ -299,11 +313,8 @@ class MqttBridge {
       console.log("[MQTT] Connected to broker");
       if (!wasConnected) this.onEvent("info", "MQTT", `Connected to ${this.broker}:${port}`);
       wasConnected = true;
-      this._publish(
-        `${topicPrefix}/bridge/status`,
-        "online",
-        { retain: true }
-      );
+      this._publish(`${topicPrefix}/bridge/status`, this.tracking ? "online" : "offline", { retain: true });
+      this._publish(this.connectionAvailability.topic, "online", { retain: true });
       // Home Assistant's MQTT integration posts its birth message here when it
       // starts. Not retained by default, so it is seen only if HA (re)starts while
       // the bridge is connected.
@@ -485,23 +496,23 @@ class MqttBridge {
     }
   }
 
-  /**
-   * Device and availability blocks shared by the bridge-level entities (the
-   * `myride_bridge` device: credentials, position stream, last frame received).
-   */
+  /** Open the data gate only after publishing the current roster. */
+  setTracking(active) {
+    if (active === this.tracking) return;
+    this.tracking = active;
+    this._publish(`${this.topicPrefix}/bridge/status`, active ? "online" : "offline", { retain: true });
+    if (!active) {
+      for (const id of this.discoveredStudents) this._publishFeedLive(id, false);
+      this.publishStreamHealth({ expected: false }, null);
+    }
+  }
+
   _bridgeDeviceConfig() {
     return {
-      device: {
-        identifiers: ["myride_bridge"],
-        name: "MyRide Bridge",
-        manufacturer: "Tyler Technologies",
-        model: "MyRide K-12 Bridge",
-      },
-      availability: {
-        topic: `${this.topicPrefix}/bridge/status`,
-        payload_available: "online",
-        payload_not_available: "offline",
-      },
+      identifiers: ["myride_bridge"],
+      name: "MyRide Bridge",
+      manufacturer: "Tyler Technologies",
+      model: "MyRide K-12 Bridge",
     };
   }
 
@@ -510,7 +521,7 @@ class MqttBridge {
    * Call once after MQTT connects.
    */
   publishCredentialStatusDiscovery() {
-    const { device, availability } = this._bridgeDeviceConfig();
+    const device = this._bridgeDeviceConfig();
 
     this._publish(
       "homeassistant/binary_sensor/myride_bridge_credentials/config",
@@ -521,7 +532,7 @@ class MqttBridge {
         payload_on: "ON",
         payload_off: "OFF",
         device_class: "problem",
-        availability,
+        availability: this.connectionAvailability,
         device,
         icon: "mdi:key-alert",
       }),
@@ -537,7 +548,7 @@ class MqttBridge {
    * connects.
    */
   publishStreamHealthDiscovery() {
-    const { device, availability } = this._bridgeDeviceConfig();
+    const device = this._bridgeDeviceConfig();
 
     // Position Stream — ON while a watched bus's frames (incl. MyRide's ~5 s
     // repeats) keep arriving, OFF when runs are expected but the stream is silent,
@@ -554,7 +565,7 @@ class MqttBridge {
         payload_off: "OFF",
         device_class: "connectivity",
         entity_category: "diagnostic",
-        availability,
+        ...this.trackingAvailability,
         device,
         origin: ORIGIN,
         icon: "mdi:access-point-network",
@@ -573,7 +584,7 @@ class MqttBridge {
         state_topic: `${this.topicPrefix}/bridge/last_frame_received`,
         device_class: "timestamp",
         entity_category: "diagnostic",
-        availability,
+        ...this.trackingAvailability,
         device,
         origin: ORIGIN,
         icon: "mdi:clock-check-outline",
@@ -653,6 +664,8 @@ class MqttBridge {
     // returns currentRun=null. Clear any retained stop/progress state so HA
     // doesn't keep showing a previous day's stop or a stale "approaching=ON".
     if (!currentRun) {
+      // Discovery may still be retained from a previous school day.
+      this._publishFeedLive(studentId, false);
       if (this.discoveredStudents.has(studentId)) {
         // "None" is HA's documented sentinel for the unknown state (an empty string
         // is *ignored* on a numeric sensor, freezing its last value).
@@ -685,11 +698,6 @@ class MqttBridge {
     const lastFixTopic = `${this.topicPrefix}/student/${studentId}/last_fix`;
     const feedLiveTopic = `${this.topicPrefix}/student/${studentId}/feed_live`;
 
-    const availability = {
-      topic: `${this.topicPrefix}/bridge/status`,
-      payload_available: "online",
-      payload_not_available: "offline",
-    };
     const deviceConfig = {
       identifiers: [`myride_student_${studentId}`],
       name: displayName,
@@ -699,6 +707,8 @@ class MqttBridge {
 
     if (!this.discoveredStudents.has(studentId)) {
       this.discoveredStudents.add(studentId);
+      // A retained ON from the previous process is not evidence of a new fix.
+      this._publishFeedLive(studentId, false);
 
       // Upgrade migration: evict any retained per-fix values an older version left
       // on the broker (distance/eta were published retained before this build), so
@@ -714,7 +724,7 @@ class MqttBridge {
           state_topic: gpsStateTopic,
           json_attributes_topic: gpsAttributesTopic,
           source_type: "gps",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:bus-school",
         }),
@@ -731,7 +741,7 @@ class MqttBridge {
           unit_of_measurement: "mph",
           device_class: "speed",
           state_class: "measurement",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:speedometer",
         }),
@@ -747,7 +757,7 @@ class MqttBridge {
           state_topic: headingTopic,
           unit_of_measurement: "°",
           state_class: "measurement",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:compass-outline",
         }),
@@ -763,7 +773,7 @@ class MqttBridge {
           state_topic: movingTopic,
           payload_on: "ON",
           payload_off: "OFF",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:bus-clock",
         }),
@@ -778,7 +788,7 @@ class MqttBridge {
           unique_id: `myride_student_${studentId}_bus`,
           state_topic: stateTopic,
           json_attributes_topic: attributesTopic,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:bus-school",
         }),
@@ -795,7 +805,7 @@ class MqttBridge {
           payload_on: "ON",
           payload_off: "OFF",
           device_class: "problem",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:bus-alert",
         }),
@@ -810,7 +820,7 @@ class MqttBridge {
           unique_id: `myride_student_${studentId}_my_stop`,
           state_topic: myStopTopic,
           json_attributes_topic: myStopAttributesTopic,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:map-marker",
         }),
@@ -830,7 +840,7 @@ class MqttBridge {
           has_entity_name: true,
           unique_id: `myride_student_${studentId}_scheduled_time`,
           state_topic: scheduledTimeTopic,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:clock-start",
@@ -851,7 +861,7 @@ class MqttBridge {
           state_class: "measurement",
           suggested_display_precision: 0,
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:bus-stop",
@@ -879,7 +889,7 @@ class MqttBridge {
           // fixes stop arriving. (No has_entity_name — this is a pre-existing entity
           // whose entity_id must stay stable.)
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:map-marker-distance",
@@ -898,7 +908,7 @@ class MqttBridge {
           device_class: "duration",
           state_class: "measurement",
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:clock-outline",
@@ -919,7 +929,7 @@ class MqttBridge {
           state_class: "measurement",
           suggested_display_precision: 0,
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:clock-alert-outline",
@@ -939,7 +949,7 @@ class MqttBridge {
           state_topic: predictedArrivalTopic,
           device_class: "timestamp",
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:clock-check-outline",
@@ -956,7 +966,7 @@ class MqttBridge {
           state_topic: approachingTopic,
           payload_on: "ON",
           payload_off: "OFF",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           icon: "mdi:bus-marker",
         }),
@@ -981,7 +991,7 @@ class MqttBridge {
           payload_off: "OFF",
           entity_category: "diagnostic",
           expire_after: PER_FIX_EXPIRE_AFTER,
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:map-marker-path",
@@ -1003,7 +1013,7 @@ class MqttBridge {
           state_topic: lastFixTopic,
           device_class: "timestamp",
           entity_category: "diagnostic",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:crosshairs-gps",
@@ -1026,7 +1036,7 @@ class MqttBridge {
           payload_off: "OFF",
           device_class: "connectivity",
           entity_category: "diagnostic",
-          availability,
+          ...this.trackingAvailability,
           device: deviceConfig,
           origin: ORIGIN,
           icon: "mdi:access-point-network",
@@ -1804,6 +1814,7 @@ class MqttBridge {
   }
 
   async disconnect() {
+    this._publish(this.connectionAvailability.topic, "offline", { retain: true });
     this._publish(
       `${this.topicPrefix}/bridge/status`,
       "offline",

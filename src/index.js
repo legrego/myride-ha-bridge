@@ -162,15 +162,7 @@ if (tokenMissing) {
   console.error("║  No MyRide credentials configured — waiting for them.    ║");
   console.error("╚═══════════════════════════════════════════════════════════╝");
   console.error();
-  if (isAddon) {
-    console.error("Easiest: enter your MyRide email and password on the app's");
-    console.error("Configuration tab, then restart the app.");
-  } else {
-    console.error("Easiest: set MYRIDE_EMAIL and MYRIDE_PASSWORD (your MyRide login)");
-    console.error("in your .env file and restart.");
-  }
-  console.error();
-  console.error("Or capture a refresh token from the MyRide web app:");
+  console.error("Capture a refresh token from the MyRide web app:");
   console.error();
   console.error("  1. Log in to https://myridek12.tylerapp.com in Chrome");
   console.error("  2. Open DevTools (F12) → Console tab");
@@ -199,7 +191,10 @@ const busStates = new Map(); // assetUniqueId → { name, lastSeen, speed, movin
 const startedAtMs = Date.now();
 const eventLog = new EventLog();
 const streamTimeline = new StreamTimeline();
-const signIn = { method: null, renewedAtMs: null, rejectedAtMs: null };
+// sessionStartedAtMs: when the user signed in to the session the refresh token
+// belongs to (the access token's auth_time), so an expiry can say how long the
+// session lasted.
+const signIn = { method: null, renewedAtMs: null, rejectedAtMs: null, sessionStartedAtMs: null };
 const STREAM_TIMELINE_SAMPLE_MS = 30_000;
 let streamTimelineInterval = null;
 
@@ -216,8 +211,7 @@ if (currentAccessToken && !config.myride.refreshToken && !passwordLogin.configur
     );
     if (expiresIn < 300) {
       console.warn(
-        "[Auth] ⚠️  Token expires very soon! Set MYRIDE_EMAIL and MYRIDE_PASSWORD " +
-        "(or MYRIDE_REFRESH_TOKEN) for auto-renewal."
+        "[Auth] ⚠️  Token expires very soon! Set MYRIDE_REFRESH_TOKEN for auto-renewal."
       );
     }
   } catch {
@@ -229,8 +223,7 @@ if (currentAccessToken && !config.myride.refreshToken && !passwordLogin.configur
 async function ensureFreshToken() {
   if (refreshTokenExpired) {
     throw new Error(
-      "MyRide credentials are expired or rejected. Submit a new refresh token on the status page, " +
-      "or fix the MyRide email and password."
+      "MyRide credentials are expired or rejected. Submit a new refresh token on the status page."
     );
   }
 
@@ -288,15 +281,24 @@ async function renewAccessToken() {
       const tokens = await auth.refresh(config.myride.refreshToken);
       currentAccessToken = tokens.accessToken;
       tokenExpiresAt = tokens.expiresIn;
+      // A renewal is still the same session, even if this JWT omits auth_time.
+      if (tokens.authTime != null) noteSession(tokens);
       console.log(
         `[Auth] Token refreshed, expires at ${new Date(tokenExpiresAt * 1000).toLocaleTimeString()}`
       );
       noteSignIn(signIn.method === "password" ? "password" : "refresh-token", "Access token renewed with the refresh token");
       return;
     } catch (err) {
-      if (!err.tokenExpired || !passwordLogin.available) throw err;
-      console.warn(`[Auth] Refresh token no longer works (${err.message}).`);
-      eventLog.add("warn", "Sign-in", "The refresh token no longer works; signing in with the email and password");
+      if (!err.tokenExpired) throw err;
+      // How long the session lasted is how often a captured token must be replaced.
+      const age = sessionAge();
+      console.warn(`[Auth] Refresh token no longer works (${err.message})${age ? `; ${age}` : ""}.`);
+      if (!passwordLogin.available) throw err;
+      eventLog.add(
+        "warn",
+        "Sign-in",
+        `The refresh token no longer works${age ? ` (${age})` : ""}; signing in with the email and password`
+      );
     }
   }
 
@@ -305,10 +307,36 @@ async function renewAccessToken() {
   config.myride.refreshToken = tokens.refreshToken;
   currentAccessToken = tokens.accessToken;
   tokenExpiresAt = tokens.expiresIn;
+  noteSession(tokens);
   console.log(
     `[Auth] Signed in, token expires at ${new Date(tokenExpiresAt * 1000).toLocaleTimeString()}`
   );
   noteSignIn("password", "Signed in with the email and password");
+}
+
+/** Nothing to sign in with: no refresh token, access token, or email and password. */
+function credentialsMissing() {
+  return !config.myride.refreshToken && !currentAccessToken && !passwordLogin.configured;
+}
+
+/** What the credentials sensor shows: missing, expired or rejected credentials. */
+function credentialsProblem() {
+  return refreshTokenExpired || credentialsMissing();
+}
+
+/** Record when the session behind the current tokens began (their auth_time). */
+function noteSession(tokens) {
+  signIn.sessionStartedAtMs = tokens.authTime == null ? null : tokens.authTime * 1000;
+}
+
+/**
+ * "the session began <ISO time>, 6.7 days ago", or "" when unknown (no token has
+ * carried an auth_time yet).
+ */
+function sessionAge(nowMs = Date.now()) {
+  if (signIn.sessionStartedAtMs == null) return "";
+  const days = (nowMs - signIn.sessionStartedAtMs) / 86_400_000;
+  return `the session began ${new Date(signIn.sessionStartedAtMs).toISOString()}, ${days.toFixed(1)} days ago`;
 }
 
 /** Record a successful sign-in or token renewal for the status page. */
@@ -344,6 +372,8 @@ let studentTracker = null;
 let refreshInterval = null;
 // The data-side startup (startBridge) once begun; null while waiting for a token.
 let bridgeStartup = null;
+// The MQTT connection once begun (startMqtt), which can precede the data side.
+let mqttStartup = null;
 
 // Bus assetUniqueId → [students] whose current run rides that bus today.
 // Rebuilt on every student poll; used to route SignalR locations to students.
@@ -394,13 +424,17 @@ let allowedBuses = config.busFilter ? new Set([config.busFilter]) : null;
 async function handleTokenExpired() {
   if (refreshTokenExpired) return; // already handled
   refreshTokenExpired = true;
+  mqttBridge?.setTracking(false);
   signIn.rejectedAtMs = Date.now();
+  const age = sessionAge();
   eventLog.add(
     "error",
     "Sign-in",
-    passwordLogin.rejection
-      ? `MyRide rejected the email and password (${passwordLogin.rejection}). Not trying them again until they change`
-      : "The MyRide refresh token is no longer valid. Tracking stopped",
+    passwordLogin.flowDisabled
+      ? `MyRide doesn't accept email and password sign-in (${passwordLogin.rejection}). Paste a refresh token on the Setup tab`
+      : passwordLogin.rejection
+        ? `MyRide rejected the email and password (${passwordLogin.rejection}). Not trying them again until they change`
+        : `The MyRide refresh token is no longer valid${age ? ` (${age})` : ""}. Tracking stopped`,
     { marker: "!" }
   );
   streamTimeline.record("stopped", Date.now());
@@ -409,7 +443,15 @@ async function handleTokenExpired() {
   console.error("║  MYRIDE CREDENTIALS NO LONGER WORK — action required     ║");
   console.error("╚═══════════════════════════════════════════════════════════╝");
   console.error();
-  if (passwordLogin.rejection) {
+  if (passwordLogin.flowDisabled) {
+    // Not the user's password: MyRide's sign-in client no longer offers the flow,
+    // so correcting the credentials or restarting can't help.
+    console.error(`MyRide doesn't accept email and password sign-in: ${passwordLogin.rejection}`);
+    console.error("This is a change on MyRide's side, not a problem with your email or password,");
+    console.error("and restarting won't help.");
+    console.error("To fix: run capture-tokens.js in your browser while signed in to MyRide and");
+    console.error("paste the refresh token on the status page (no restart needed).");
+  } else if (passwordLogin.rejection) {
     console.error(`MyRide rejected the email and password: ${passwordLogin.rejection}`);
     console.error(isAddon
       ? "To fix: correct them on the app's Configuration tab and restart the app,"
@@ -418,12 +460,13 @@ async function handleTokenExpired() {
     console.error("The bridge won't try this email and password again until then.");
   } else {
     console.error("Your MyRide refresh token is no longer valid.");
-    console.error("To fix: set your MyRide email and password so the bridge can sign in");
-    console.error("itself, or re-run capture-tokens.js in your browser and paste the new");
+    console.error("To fix: re-run capture-tokens.js in your browser and paste the new");
     console.error("refresh token on the status page (no restart needed).");
   }
   console.error();
-  console.error("[Bridge] Stopping data stream. MQTT stays connected for HA visibility.");
+  console.error(mqttBridge
+    ? "[Bridge] Stopping data stream. MQTT stays connected for HA visibility."
+    : "[Bridge] Stopping data stream.");
 
   // Stop retrying token refreshes
   if (refreshInterval) {
@@ -473,6 +516,7 @@ async function handleNewToken(newRefreshToken) {
   currentAccessToken = tokens.accessToken;
   tokenExpiresAt = tokens.expiresIn;
   refreshTokenExpired = false;
+  noteSession(tokens);
   // When this token expires, the email and password may be tried again.
   passwordLogin.reset();
 
@@ -665,7 +709,7 @@ function streamStatus(nowMs) {
 }
 
 function publishStreamHealth(nowMs) {
-  if (mqttBridge) mqttBridge.publishStreamHealth(streamStatus(nowMs), lastFrameAnyMs, nowMs);
+  if (mqttBridge && !refreshTokenExpired) mqttBridge.publishStreamHealth(streamStatus(nowMs), lastFrameAnyMs, nowMs);
 }
 
 /**
@@ -694,10 +738,12 @@ function getBridgeStatus() {
     version,
     tokenExpired: refreshTokenExpired,
     // No token configured yet: the UI asks for one (the bridge is waiting on it).
-    tokenMissing: !config.myride.refreshToken && !currentAccessToken && !passwordLogin.configured,
+    tokenMissing: credentialsMissing(),
     // Email/password sign-in: null when not configured; `rejected` is MyRide's
     // reason once it has refused them. The email isn't exposed.
-    login: passwordLogin.configured ? { rejected: passwordLogin.rejection } : null,
+    login: passwordLogin.configured
+      ? { rejected: passwordLogin.rejection, flowDisabled: passwordLogin.flowDisabled }
+      : null,
     tokenExpiresAt: tokenExpiresAt ? new Date(tokenExpiresAt * 1000).toISOString() : null,
     tokenExpiresInSeconds: tokenExpiresAt ? Math.max(0, tokenExpiresAt - now) : null,
     signalrConnected: signalrClient ? signalrClient.state === "Connected" : false,
@@ -717,6 +763,8 @@ function getBridgeStatus() {
       // The 50-minute renewal timer, or the access token's expiry without one.
       nextRenewalAt: refreshInterval && signIn.renewedAtMs ? isoOrNull(signIn.renewedAtMs + REFRESH_INTERVAL_MS) : null,
       rejectedAt: isoOrNull(signIn.rejectedAtMs),
+      // When the user signed in to the session the refresh token belongs to.
+      sessionStartedAt: isoOrNull(signIn.sessionStartedAtMs),
       tenant: config.myride.tenantId
         ? { id: maskId(config.myride.tenantId), source: configuredTenantId ? "configured" : "token" }
         : null,
@@ -742,7 +790,7 @@ function getBridgeStatus() {
       devices: mqtt.discovery.devices,
       entities: mqtt.discovery.entities,
       haStatus: mqtt.haStatus,
-      credentialsProblem: refreshTokenExpired,
+      credentialsProblem: credentialsProblem(),
       entityCheck: isAddon ? entityCheck : null,
     },
     options: describeOptions({
@@ -795,6 +843,13 @@ async function main() {
 
   if (tokenMissing) {
     console.log("[Bridge] Waiting for a refresh token from the status page (POST /token).");
+    // Connect anyway, so Home Assistant shows the credentials problem rather than
+    // an offline bridge.
+    startMqtt()
+      .then((bridge) => {
+        if (!bridge) console.warn("[MQTT] No MQTT_BROKER set. The bridge needs one before it can use a token.");
+      })
+      .catch((err) => console.error(`[MQTT] ${err.message}`));
     return;
   }
   runBridge();
@@ -809,10 +864,10 @@ function runBridge() {
   bridgeStartup = startBridge().catch(async (err) => {
     if (err.tokenExpired) {
       await handleTokenExpired();
-      // Expired at the first token check: nothing was built, so a new token
+      // Expired at the first token check: only MQTT was built, so a new token
       // must start the bridge rather than hot-swap into it.
-      if (!mqttBridge) bridgeStartup = null;
-      console.log(passwordLogin.rejection
+      if (!studentTracker) bridgeStartup = null;
+      console.log(passwordLogin.rejection && !passwordLogin.flowDisabled
         ? "[Bridge] Idling — fix the MyRide email and password, or submit a refresh token on the status page."
         : "[Bridge] Idling — submit a new refresh token on the status page.");
     } else {
@@ -822,23 +877,28 @@ function runBridge() {
   });
 }
 
-async function startBridge() {
-  const modes = [];
-  if (config.myride.refreshToken) modes.push("refresh token");
-  if (passwordLogin.configured) modes.push(`email and password for ${passwordLogin.username}`);
-  console.log(
-    `[Auth] Mode: ${modes.length ? `${modes.join(", then ")} — auto-renewing` : "static access token"}`
-  );
+/**
+ * Connect to MQTT (once; later calls share the first) and publish the bridge-level
+ * discovery: the credentials sensor, position stream and last frame. Resolves to
+ * the MqttBridge, or null when no broker is configured (standalone without
+ * MQTT_BROKER). As an add-on it waits for the Supervisor's broker.
+ *
+ * Runs before sign-in: when sign-in fails at startup or nothing is configured,
+ * Home Assistant must see the credentials sensor ON. Without a connection it only
+ * sees the bridge offline, with every entity unavailable.
+ */
+function startMqtt() {
+  if (!mqttStartup) mqttStartup = connectMqtt();
+  return mqttStartup;
+}
 
-  // Step 1: Get an initial access token, and the tenant ID it carries
-  applyTenantId(await ensureFreshToken());
-
-  // Step 2: Set up MQTT bridge (as an add-on, default to the Supervisor's broker)
+async function connectMqtt() {
   if (isAddon && !config.mqtt.broker) {
     const service = await waitForMqttService();
     Object.assign(config.mqtt, service);
     console.log(`[MQTT] Using Supervisor-provided broker ${service.broker}:${service.port}`);
   }
+  if (!config.mqtt.broker) return null;
   mqttBridge = new MqttBridge({
     broker: config.mqtt.broker,
     port: config.mqtt.port,
@@ -850,10 +910,34 @@ async function startBridge() {
     onEvent: (level, category, message) => eventLog.add(level, category, message),
   });
 
-  // Publish credential status sensor (problem = OFF means credentials are OK)
+  // Credentials sensor (problem = OFF means the credentials work). Its state is
+  // published once sign-in succeeds or fails; a failure (or no credentials) seen
+  // while this was connecting is published now.
   mqttBridge.publishCredentialStatusDiscovery();
-  mqttBridge.publishCredentialStatus(false);
+  if (credentialsProblem()) mqttBridge.publishCredentialStatus(true);
   mqttBridge.publishStreamHealthDiscovery();
+  publishStreamHealth(Date.now());
+  return mqttBridge;
+}
+
+async function startBridge() {
+  const modes = [];
+  if (config.myride.refreshToken) modes.push("refresh token");
+  if (passwordLogin.configured) modes.push(`email and password for ${passwordLogin.username}`);
+  console.log(
+    `[Auth] Mode: ${modes.length ? `${modes.join(", then ")} — auto-renewing` : "static access token"}`
+  );
+
+  // Step 1: Connect to MQTT before signing in, so that a sign-in failure reaches
+  // Home Assistant as the credentials sensor rather than as an offline bridge.
+  if (!(await startMqtt())) {
+    throw new Error("No MQTT broker set. Set MQTT_BROKER (and MQTT_PORT, MQTT_USERNAME, MQTT_PASSWORD if needed).");
+  }
+
+  // Step 2: Get an initial access token, and the tenant ID it carries
+  applyTenantId(await ensureFreshToken());
+  // Signed in: clear any problem a previous run left on the retained sensor.
+  mqttBridge.publishCredentialStatus(false);
 
   // Step 3: Start student tracker (drives dynamic bus filter)
   const myRideApi = new MyRideApi({
@@ -894,6 +978,7 @@ async function startBridge() {
       lastWatchedLabel = label;
     }
     const decision = streamSupervisor.setWatchedBuses(watched, Date.now());
+    mqttBridge.setTracking(true);
     if (decision) reconnectSignalR(decision.reason, describeRunsChanged(decision.detail));
     // One-time migration: remove legacy per-bus entities from HA
     for (const bus of snapshot.activeBuses) {
@@ -1120,7 +1205,7 @@ async function startBridge() {
       `[Bridge] ⚠️  Static token mode — will expire in ${Math.round(remaining / 60)} minutes.`
     );
     console.warn(
-      `[Bridge]    Set MYRIDE_EMAIL and MYRIDE_PASSWORD (or MYRIDE_REFRESH_TOKEN) in .env for continuous operation.`
+      `[Bridge]    Set MYRIDE_REFRESH_TOKEN in .env for continuous operation.`
     );
   }
 }

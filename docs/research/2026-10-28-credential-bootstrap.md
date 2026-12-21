@@ -3,6 +3,33 @@
 **Date:** 2026-10-28
 **Question:** Can users connect the bridge without pasting a script into the browser console to pull a refresh token out of `sessionStorage`?
 
+## Update 2026-12-21: email and password sign-in is off
+
+Option A below stopped working. On a live install, on 2026-12-19 at 13:42 UTC, the
+bridge's refresh token returned `Refresh Token has expired`. Its email and password
+fallback then got `InvalidParameterException: USER_PASSWORD_AUTH flow not enabled for
+this client`. Probing the client again on 2026-12-21, with a made-up username as in
+the table below:
+
+| AuthFlow | Response |
+|---|---|
+| `USER_PASSWORD_AUTH` | `USER_PASSWORD_AUTH flow not enabled for this client` |
+| `USER_SRP_AUTH` | `USER_SRP_AUTH is not enabled for the client.` |
+| `CUSTOM_AUTH` | `CUSTOM_AUTH is not enabled for the client.` |
+| `USER_AUTH` | `USER_AUTH flow not enabled for this client` |
+| `REFRESH_TOKEN_AUTH` | `Invalid Refresh Token` (still enabled) |
+
+The client is shared by every district, so this affects everyone. The bridge keeps the
+email and password code: it tries once per refresh token and reports a turned-off flow
+separately from a wrong password. A captured refresh token is now the only way in.
+That makes option B (sign in on MyRide's own page, then paste the redirect URL) the
+only way left to avoid DevTools. It still needs the HAR capture described there.
+
+When the expired token was issued is unknown, so the refresh-token lifetime is too:
+it may no longer be Cognito's 30-day default. The bridge now logs the session's age
+(from the access token's `auth_time`) when a refresh token stops working, so the next
+expiry will measure it.
+
 ## What we know about MyRide auth
 
 Facts from public endpoints (probed 2026-10-28):
